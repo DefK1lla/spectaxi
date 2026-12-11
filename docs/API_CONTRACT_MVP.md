@@ -200,13 +200,13 @@
 
 При `false` исполнитель не попадает в выдачу по **срочным** заказам; по плановым виден. Если `executor_subscription_enabled` и подписка не `active` — не в поиске вообще (`409 SUBSCRIPTION_REQUIRED` на попытку включить флаг без оплаты).
 
-### `GET /executor/payout-card`
+### `GET /executor/payout-methods`
 
-`{ "card_mask": "•••• 1234", "added_at": "..." }` или `null`.
+Список способов выплат исполнителя (`id`, `method_type`, `display_mask`, `status`: `active` | `invalidated` | `deleted`, `invalidation_reason`, `is_ready_for_secure_deal`, `added_at`). В MVP используется банковская карта физлица/самозанятого (бизнес-карты в Safe Deal ЮKassa не допускаются).
 
-### `PUT /executor/payout-card`
+### `PUT /executor/payout-methods/card`
 
-Привязать или заменить карту для выплат по безопасной сделке. Карту исполнитель вводит в виджете ЮKassa, в API приходит только синоним.
+Привязать или заменить карту для выплат по безопасной сделке. Карту исполнитель вводит в виджете выплат ЮKassa (`type: "safedeal"`), в API приходит только синоним (`payout_token`) и маска. Деактивирует прежний активный метод. Если по завершённым заказам есть выплата в статусе `payout_failed`, после замены карты исполнитель может вызвать `POST /orders/{orderId}/payouts/retry`.
 
 Запрос:
 
@@ -217,9 +217,9 @@
 }
 ```
 
-### `DELETE /executor/payout-card`
+### `DELETE /executor/payout-methods/{methodId}`
 
-Удалить карту. `409 PAYOUT_PENDING`, если по заказу исполнителя со сделкой платёж `authorized` (ждёт выплаты).
+Удалить способ выплат. `409 PAYOUT_METHOD_IN_USE`, если у исполнителя есть заказы со сделками в статусах `open` (на `awaiting_payment`), `funds_secured`, `payout_eligible` (включая 48-часовое окно спора), `dispute_frozen`, `payout_pending`.
 
 ### `POST /executor/subscription/pay`
 
@@ -311,8 +311,11 @@
         "full_name": "Иван Петров",
         "avatar_url": "https://...",
         "reviews_avg": 4.7,
-        "reviews_count": 12
-      }
+        "reviews_count": 12,
+        "secure_deal_ready": true
+      },
+      "secure_deal_available": true,
+      "secure_deal_unavailable_reason": null
     }
   ]
 }
@@ -344,7 +347,7 @@
 
 `save_as_draft: true` → статус `draft`, без кандидата. Иначе сразу `published` и запрос одному исполнителю.
 
-В теле: `executor_user_id` и `machinery_unit_id` обязательны, если не черновик; `category_id`, `pricing_type`, `quantity`, `search_mode`, `planned_start_at` + `planned_end_at` (если planned; начало **в будущем**, конец **строго позже** начала), при urgent — опционально только `planned_end_at` («нужно к»), точка (`address_text`, `location_lat`, `location_lng`), `description` (необязательно), `settlement_mode` (`direct_payment` по умолчанию; `secure_deal` — переключатель на экране отправки). Сервер пишет `unit_rate` и `computed_amount` по текущим ставкам машины и `search_activity_at`. При `secure_deal` — ещё `deal_fee_amount` и `amount_to_pay`.
+В теле: `executor_user_id` и `machinery_unit_id` обязательны, если не черновик; `category_id`, `pricing_type`, `quantity`, `search_mode`, `planned_start_at` + `planned_end_at` (если planned; начало **в будущем**, конец **строго позже** начала), при urgent — опционально только `planned_end_at` («нужно к»), точка (`address_text`, `location_lat`, `location_lng`), `description` (необязательно), `settlement_mode` (`direct_payment` | `secure_deal`). Сервер рассчитывает суммы в минорных единицах (`BIGINT`, копейки): `unit_rate_minor`, `computed_amount_minor`, `seller_payout_amount_minor` и `search_activity_at`. При `secure_deal` — ещё `fee_config_id`, `platform_fee_amount_minor` и `amount_to_pay_minor`.
 
 Ошибки:
 
@@ -355,7 +358,10 @@
 - `409 EXECUTOR_NOT_ACCEPTING_URGENT` — срочный запрос исполнителю с выключенным флагом;
 - `409 EXECUTOR_BUSY_WINDOW` — окно заказа пересекается с занятостью исполнителя (он не должен был быть в выдаче; гонка/устаревший UI);
 - `409 SUBSCRIPTION_REQUIRED` — при включённом флаге подписки исполнитель без активной подписки;
-- `409 SECURE_DEAL_DISABLED` — `secure_deal` при выключенном `secure_deal_enabled`.
+- `409 SECURE_DEAL_DISABLED` — `secure_deal` при выключенном `secure_deal_enabled`;
+- `409 PAYOUT_METHOD_REQUIRED` — у исполнителя нет активного метода выплат для `secure_deal`;
+- `409 SECURE_DEAL_AMOUNT_LIMIT_EXCEEDED` — `amount_to_pay_minor` превышает лимит сделки (150 000 ₽ для ЮKassa);
+- `409 PLANNED_WINDOW_EXCEEDS_DEAL_TTL` — `planned_end_at` + окно спора (48ч) + буфер не укладываются в 180-дневный срок жизни сделки.
 
 ### `PATCH /orders/{orderId}`
 
@@ -364,7 +370,7 @@
 - `draft` — любые поля.
 - `published` — только если нет кандидата `notified` (иначе `409 PENDING_CANDIDATE`). Статус не меняется, `search_activity_at` обновляется.
 - `in_negotiation` — `details_version++`, дедлайн подтверждения условий заново, уведомление исполнителю.
-- `awaiting_payment` — отменить/вернуть платёж, статус `in_negotiation`, `details_version++`, уведомление исполнителю.
+- `awaiting_payment` — пометить `pending`-попытку `abandoned` (или при `funds_secured` создать `refund_attempt`), перевести старую сделку в `superseded`, статус `in_negotiation`, `details_version++`, уведомление исполнителю.
 
 Иначе `409 INVALID_STATE_TRANSITION`.
 
@@ -388,7 +394,7 @@
 
 Запрещено, если по заказу у этого исполнителя уже есть `declined`, `auto_declined`, `expired`, `negotiation_rejected` или `terms_expired`. После `withdrawn` — разрешено: **UPDATE** той же строки кандидата снова в `notified` (в БД unique `(order_id, executor_user_id)` — `DOMAIN_MODEL_AND_ERD.md` §5).
 
-Ошибки: те же, что у `POST /orders` (`PROFILE_INCOMPLETE`, `CANNOT_ORDER_OWN_MACHINERY`, `LICENSE_NOT_APPROVED`, `EXECUTOR_NOT_ACCEPTING_URGENT`, `SUBSCRIPTION_REQUIRED`), плюс `409 PENDING_CANDIDATE`, `409 EXECUTOR_EXCLUDED`.
+Ошибки: те же, что у `POST /orders` (`PROFILE_INCOMPLETE`, `CANNOT_ORDER_OWN_MACHINERY`, `LICENSE_NOT_APPROVED`, `EXECUTOR_NOT_ACCEPTING_URGENT`, `SUBSCRIPTION_REQUIRED`, `PAYOUT_METHOD_REQUIRED`, `SECURE_DEAL_AMOUNT_LIMIT_EXCEEDED`, `PLANNED_WINDOW_EXCEEDS_DEAL_TTL`), плюс `409 PENDING_CANDIDATE`, `409 EXECUTOR_EXCLUDED`.
 
 Запрос:
 
@@ -414,13 +420,13 @@
 
 ### `POST /orders/{orderId}/confirm-terms`
 
-Исполнитель фиксирует текущие условия. Только `in_negotiation`. Дедлайн: `terms_confirm_deadline_at` плюс **30 секунд форы** (`ORDER_STATE_MACHINE.md` §7). Тело: `{ "details_version": 2 }`. Несовпадение версии — `409 STALE_ORDER_DETAILS`. `secure_deal` без привязанной карты для выплат — `409 PAYOUT_CARD_REQUIRED`.
+Исполнитель фиксирует текущие условия. Только `in_negotiation`. Дедлайн: `terms_confirm_deadline_at` плюс **30 секунд форы** (`ORDER_STATE_MACHINE.md` §7). Тело: `{ "details_version": 2 }`. Несовпадение версии — `409 STALE_ORDER_DETAILS`. `secure_deal` без активного метода выплат — `409 PAYOUT_METHOD_REQUIRED`; при выходе за TTL сделки — `409 PLANNED_WINDOW_EXCEEDS_DEAL_TTL`; при превышении лимита 150 000 ₽ — `409 SECURE_DEAL_AMOUNT_LIMIT_EXCEEDED`.
 
 Если клиент в ту же гонку отменяет заказ или отклоняет партнёра — побеждает клиент, confirm-terms → `409 ORDER_NO_LONGER_RELEVANT`.
 
 При пересечении окон с другими заказами исполнителя — в ответе тот же опциональный `availability_warning`, что у accept; подтверждение **не** блокируется.
 
-`direct_payment`: **срочный** → `in_progress`; **плановый** → `scheduled`; плюс активное assignment. `secure_deal` → `awaiting_payment` + активное assignment + `payment_deadline_at`; после оплаты холдом — срочный `in_progress`, плановый `scheduled`. Назначение при возврате в поиск не удаляется — `released_at` (`ORDER_CONSISTENCY.md`).
+`direct_payment`: **срочный** → `in_progress`; **плановый** → `scheduled`; плюс активное assignment. `secure_deal` → `awaiting_payment` + активное assignment + `payment_deadline_at`; после подтверждения оплаты провайдером (`funds_secured`) — срочный `in_progress`, плановый `scheduled`. Назначение при возврате в поиск не удаляется — `released_at` (`ORDER_CONSISTENCY.md`).
 
 ### `GET /orders/{orderId}`
 
@@ -462,7 +468,7 @@
 
 ### `POST /orders/{orderId}/reject-negotiation`
 
-Клиент или исполнитель отклоняет партнёра. Доступно на `in_negotiation` **и** `awaiting_payment`. Нужна причина стадии. Кандидат → `negotiation_rejected`, активное назначение помечается снятым (`released_at`, строка не удаляется), заказ → `published`. Если на `awaiting_payment` была живая попытка оплаты — её отменяют / холд возвращают до смены статуса. Матрица согласованности — `ORDER_CONSISTENCY.md`.
+Клиент или исполнитель отклоняет партнёра. Доступно на `in_negotiation` **и** `awaiting_payment`. Нужна причина стадии. Кандидат → `negotiation_rejected`, активное назначение помечается снятым (`released_at`, строка не удаляется), заказ → `published`. Если на `awaiting_payment` была `pending`-попытка — она помечается `abandoned` (сверка в reconcile), сделка `superseded`; если уже было `funds_secured` — создаётся `refund_attempt` до смены статуса. Матрица согласованности — `ORDER_CONSISTENCY.md`.
 
 На `awaiting_payment` обязателен `Idempotency-Key` (§8.0).
 
@@ -486,9 +492,9 @@
 
 Иначе `409 CANCEL_NOT_ALLOWED` (в том числе исполнителю на `in_negotiation` / `awaiting_payment` — ему `reject-negotiation`; на `in_progress` — только спор).
 
-На `published` причина **не нужна**; ожидающий кандидат, если есть, закрывается как `withdrawn`, исполнителю уведомление. На остальных — код стадии (`CANCELLATION_REASONS.md`; для `scheduled` — стадия `planned_before_start`). Платёж/холд, если есть, отменяется или возвращается, затем `cancelled`.
+На `published` причина **не нужна**; ожидающий кандидат, если есть, закрывается как `withdrawn`, исполнителю уведомление. На остальных — код стадии (`CANCELLATION_REASONS.md`; для `scheduled` — стадия `planned_before_start`). На `awaiting_payment` `pending`-попытка помечается `abandoned`, при `funds_secured` (в т.ч. на `scheduled`) создаётся `refund_attempt`, затем `cancelled`.
 
-На `awaiting_payment` и при живом холде `authorized` (в т.ч. на `scheduled`) обязателен `Idempotency-Key` (§8.0).
+На `awaiting_payment` и при `funds_secured` (в т.ч. на `scheduled`) обязателен `Idempotency-Key` (§8.0).
 
 Запрос:
 
@@ -505,7 +511,7 @@
 
 ### `POST /orders/{orderId}/disputes`
 
-Новая претензия (новая строка `disputes`). Только из `in_progress` или `completed` (в том числе после подтверждения одной стороны). С `completed` — не позже **2 суток** после перехода в `completed` (`409 DISPUTE_WINDOW_EXPIRED`). С `scheduled` спор нельзя. Иначе `409 DISPUTE_NOT_ALLOWED`. Если уже есть спор `open` — `409 DISPUTE_ALREADY_OPEN`. Деньги после `captured` админ через API не двигает (`ORDER_STATE_MACHINE.md` §5.5).
+Новая претензия (новая строка `disputes`). Только из `in_progress` или `completed` (в том числе после подтверждения одной стороны). С `completed` — не позже **48 часов** после перехода в `completed` (`409 DISPUTE_WINDOW_EXPIRED`). При открытии спора в этом окне выплата по `secure_deal` блокируется (`payment_deals` → `dispute_frozen`). С `scheduled` спор нельзя. Иначе `409 DISPUTE_NOT_ALLOWED`. Если уже есть спор `open` — `409 DISPUTE_ALREADY_OPEN`. Деньги после `paid_out` админ через API не двигает (`ORDER_STATE_MACHINE.md` §5.5).
 
 `multipart/form-data`: `reason_code` обязателен (коды стадии; `not_paid` — только при `direct_payment`), при `other` — `reason_text`. Фото к причине нет.
 
@@ -543,9 +549,9 @@
 
 ### `POST /orders/{orderId}/confirm-execution`
 
-Любая сторона на `in_progress`. Когда подтвердили оба — `completed` и выплата при сделке. Если подтвердил один — ставится `execution_confirm_deadline_at` = сейчас + 1 сутки; молчание второй стороны → автоподтверждение (`late_confirm` −3 молчавшему). Открытый спор до истечения таймера — таймер снимается.
+Любая сторона на `in_progress`. Когда подтвердили оба — заказ переходит в `completed`, фиксируются `completed_at`, `dispute_window_ends_at = completed_at + 48h`, `payout_eligible_at = dispute_window_ends_at`. При `secure_deal` выплата **не** запускается сразу — сделка переходит в `payout_eligible` и ждёт окончания 48-часового окна спора. Если подтвердил один — ставится `execution_confirm_deadline_at` = сейчас + 1 сутки; молчание второй стороны → автоподтверждение (`late_confirm` −3 молчавшему). Открытый спор до истечения таймера — таймер снимается.
 
-Обязателен `Idempotency-Key` (§8.0): повтор не должен создать вторую выплату.
+Обязателен `Idempotency-Key` (§8.0).
 
 ### `POST /orders/{orderId}/reviews`
 
@@ -624,28 +630,31 @@
 | Операция                                                  | Когда                                                                         |
 | --------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | `POST /orders/{orderId}/secure-deal/create-payment`       | всегда                                                                        |
-| `POST /orders/{orderId}/cancel`                           | заказ в `awaiting_payment` / `scheduled` **или** есть живой холд `authorized` |
+| `POST /orders/{orderId}/payouts/retry`                    | всегда                                                                        |
+| `POST /orders/{orderId}/cancel`                           | заказ в `awaiting_payment` / `scheduled` **или** сделка в `funds_secured`     |
 | `POST /orders/{orderId}/reject-negotiation`               | заказ в `awaiting_payment`                                                    |
-| `POST /orders/{orderId}/confirm-execution`                | всегда (может запустить payout)                                               |
-| `POST /admin/orders/{orderId}/disputes/{disputeId}/close` | если админ двигает деньги (выплата / возврат холда)                           |
-| `POST /admin/orders/{orderId}/cancel`                     | если есть холд `authorized` на возврат                                        |
+| `POST /orders/{orderId}/confirm-execution`                | всегда                                                                        |
+| `POST /admin/orders/{orderId}/disputes/{disputeId}/close` | если админ двигает деньги (выплата / возврат)                                 |
+| `POST /admin/deals/{dealId}/refunds/retry`                | всегда                                                                        |
+| `POST /admin/orders/{orderId}/cancel`                     | если сделка в `funds_secured` / `dispute_frozen` / `payout_eligible` на возврат |
 
-Повтор с тем же ключом и тем же телом — тот же результат, без второго списания / второй сделки / второй выплаты. Webhook идемпотентен по `provider_event_id` (отдельный механизм, не клиентский заголовок).
+Повтор с тем же ключом и тем же телом — тот же результат, без второго списания / второй сделки / второй выплаты. Webhook идемпотентен по составному ключу `dedup_key = "{provider_code}:{event_type}:{provider_object_id}"` (`payment_webhook_events`).
 
 `POST .../candidates/.../accept` — `Idempotency-Key` уже обязателен (§6); к деньгам не относится, правило не меняется.
 
 ### `POST /orders/{orderId}/secure-deal/create-payment`
 
-Создание сделки и платежа у провайдера. Только `awaiting_payment` + `secure_deal`. Сумма = `order_pricing.amount_to_pay` (клиент сумму не передаёт). Оплата зачисляется на баланс сделки → `authorized` → заказ **срочный** `in_progress` / **плановый** `scheduled`. При `completed` сервер создаёт выплату исполнителю на привязанную карту на `computed_amount` → `captured`. При отмене / возврате в поиск — возврат клиенту.
+Создание сделки (с `fee_moment = deal_closed`, если ещё не создана для текущей `details_version`) и попытки оплаты у провайдера (`deal.id` + `deal.settlements`). Только `awaiting_payment` + `secure_deal`. Сумма = `order_pricing.amount_to_pay_minor` (клиент сумму не передаёт), доля исполнителя = `seller_payout_amount_minor`. Доступные способы оплаты для Safe Deal ЮKassa: карты, SberPay, ЮMoney (**без СБП**). После подтверждения оплаты (`funds_secured`) → **срочный** `in_progress` / **плановый** `scheduled`. По истечении 48-часового окна после `completed` без открытого спора сервер создаёт выплату исполнителю на `seller_payout_amount_minor` → `payout_pending` → `paid_out`. При отмене / возврате в поиск — полный возврат клиенту (`refund_pending` → `refunded`).
 
 Обязателен заголовок `Idempotency-Key`.
 
 Поведение попыток:
 
-- на заказ — история `payment_records`; одновременно не больше одной записи в `pending` \| `authorized`;
-- тот же ключ при живом `pending` → `200` с тем же `payment_id` / `payment_url`, без нового вызова создания сделки у провайдера (если ids ещё неизвестны — сначала reconcile);
-- после `failed` — новая попытка = **новый** `payment_records`; статус заказа не меняется (`awaiting_payment` до дедлайна или иного перехода);
-- порядок записи: сначала `pending` + ключ в БД, затем вызов провайдера; сбой между ними чинит reconcile job (`ORDER_STATE_MACHINE.md` §5.3).
+- на версию условий `(order_id, details_version)` — 1 `payment_deals` и `1..N` последовательных `payment_attempts`; одновременно не больше одной записи `payment_attempts` в `creating` \| `pending` \| `succeeded` (на сделку и на заказ);
+- тот же `Idempotency-Key` ИЛИ наличие живой `pending`-попытки на текущую версию условий → `200` с теми же `deal_id`, `payment_attempt_id`, `confirmation_url`, `status: "pending"`, без нового вызова провайдера (если IDs ещё неизвестны — сначала crash-reconcile);
+- закрытие формы оплаты и возврат по deep link статус `pending` **не меняет** — клиент может нажать «Продолжить оплату»;
+- только после подтверждённого провайдером `canceled` или `create_failed` можно создать новую попытку оплаты в рамках той же сделки; заказ остаётся `awaiting_payment` до дедлайна или иного перехода;
+- порядок записи: сначала `creating` + `idempotency_key` в БД в одной TX с `FOR UPDATE` заказа, затем вызов провайдера (`POST /v3/deals` → `POST /v3/payments`); сбой между ними чинит crash-reconcile (`ORDER_STATE_MACHINE.md` §5.3).
 
 Запрос:
 
@@ -659,44 +668,55 @@
 
 ```json
 {
-  "payment_id": "uuid",
+  "deal_id": "uuid",
+  "payment_attempt_id": "uuid",
   "provider": "yookassa",
+  "provider_deal_id": "dl-...",
   "provider_payment_id": "2f8f...",
   "status": "pending",
-  "payment_url": "https://..."
+  "confirmation_url": "https://...",
+  "amount_to_pay_minor": 2968000,
+  "currency": "RUB"
 }
 ```
 
 Ошибки (дополнительно к общим):
 
-- `409 PAYMENT_ALREADY_AUTHORIZED` — по заказу уже есть `authorized`;
-- `409 ORDER_NOT_AWAITING_PAYMENT` — заказ не в `awaiting_payment`.
+- `409 PAYMENT_ALREADY_SUCCEEDED` — по заказу уже подтверждена оплата (`funds_secured`);
+- `409 ORDER_NOT_AWAITING_PAYMENT` — заказ не в `awaiting_payment`;
+- `409 PAYOUT_METHOD_REQUIRED` — у исполнителя больше нет активного метода выплат;
+- `409 SECURE_DEAL_AMOUNT_LIMIT_EXCEEDED` — сумма превышает 150 000 ₽;
+- `409 PLANNED_WINDOW_EXCEEDS_DEAL_TTL` — дата окончания вышла за лимит срока жизни сделки.
 
 ### `GET /orders/{orderId}/payment-status`
 
-Актуальная попытка оплаты (живая `pending` \| `authorized`, иначе последняя по времени) и её `payment_status`. История попыток в MVP в ответе не обязательна.
+Актуальное состояние сделки (`payment_deals`), активной/последней попытки оплаты (`payment_attempts`), возврата (`refund_attempts`), выплаты (`payout_attempts`), а также флаги для UI: `can_continue_payment`, `can_retry_payment`, `dispute_window_ends_at`, `payout_eligible_at`, `confirmation_url` (только при `pending`).
+
+### `POST /orders/{orderId}/payouts/retry`
+
+Доступно исполнителю после `payout_failed`, если привязан актуальный активный `payout_method` и нет открытого спора. Обязателен `Idempotency-Key`. Проверяет, что предыдущая `payout_attempts` завершена в `canceled`/`create_failed`, создаёт новую попытку выплаты с новым ключом идемпотентности.
 
 ### `POST /payments/webhooks/{providerCode}`
 
-Webhook от платежного провайдера.
+Webhook от платежного провайдера (события: `payment.succeeded`, `payment.canceled`, `refund.succeeded`, `refund.canceled`, `payout.succeeded`, `payout.canceled`, `deal.closed`).
 
 Требования:
 
-- проверка подлинности: ЮKassa уведомления не подписывает, поэтому запрос принимается только с IP-адресов из списка ЮKassa, а статус объекта (платёж / выплата / сделка) сервер **перезапрашивает** через API провайдера и верит только ответу API, не телу уведомления;
-- идемпотентность по `provider_event_id`;
-- асинхронная обработка;
-- фиксация результата в `payment_webhook_events`.
+- проверка подлинности: ЮKassa уведомления не подписывает, поэтому запрос принимается только с официальных IP-адресов ЮKassa, а статус объекта (платёж / возврат / выплата / сделка) сервер **перезапрашивает** через `GET` API провайдера и верит только ответу API, не телу уведомления;
+- дедупликация по составному ключу `dedup_key = "{provider_code}:{event_type}:{provider_object_id}"` в `payment_webhook_events`;
+- быстрый ответ `200 OK` после записи и асинхронная обработка в `pg-boss` через единый `PaymentStateApplier`;
+- фискализация 54-ФЗ: при `payment.succeeded` и `refund.succeeded` постановка задачи на отправку чека на сумму `platform_fee_amount_minor` через стороннюю кассу (`POST /v3/receipts`).
 
-Нормальный `authorized` при заказе `awaiting_payment` → срочный `in_progress` / плановый `scheduled`.
+Нормальный `payment.succeeded` при заказе `awaiting_payment` и сделке `open` → `funds_secured` → срочный `in_progress` / плановый `scheduled`.
 
-Поздний `authorized`, если заказ уже ушёл из ожидания оплаты (`ORDER_STATE_MACHINE.md` §5.4):
+Поздний `payment.succeeded`, если заказ уже ушёл из ожидания оплаты или сделка `superseded` (`ORDER_STATE_MACHINE.md` §5.4):
 
-- заказ `cancelled` или `published` → автовозврат клиенту, платёж `refunded`, заказ не поднимать;
-- иначе → не двигать деньги автоматически; эскалация в `disputed` + алерт админу.
+- заказ `cancelled` или `published`, либо сделка `superseded` → автовозврат клиенту (`refund_attempts`, `reason_code = late_payment`), заказ не поднимать;
+- иначе → не двигать деньги автоматически; `reconciliation_required` + эскалация в `disputed` + алерт админу.
 
-Если истёк срок сделки (180 дней), провайдер вернул деньги клиенту, а статус платежа был `authorized` — заказ → `disputed`. Неоплаченный заказ провайдер не трогает; наш таймаут возвращает заказ в `published`. `failed` у попытки оплату заказа в `published` / `cancelled` сам по себе не переводит.
+Если истёк срок сделки (180 дней), провайдер вернул деньги клиенту, а сделка была в `funds_secured` / `dispute_frozen` → `expired_refunded_by_provider`, заказ → `disputed`, алерт админу.
 
-Регулярный reconcile (не HTTP endpoint клиента): та же логика apply, что у webhook — `ORDER_STATE_MACHINE.md` §5.3. Клиентский API сверку не вызывает.
+Регулярный reconcile (~10 мин) и ежедневная финансовая сверка за `T-1` используют ту же логику `PaymentStateApplier`, что и webhook — `ORDER_STATE_MACHINE.md` §5.3. Клиентский API сверку не вызывает.
 
 ## 8.1) Уведомления
 
@@ -754,7 +774,7 @@ Webhook от платежного провайдера.
 
 ### `POST /admin/licenses/{licenseId}/review`
 
-`{ "decision": "approved" | "rejected" | "revoke", "comment": null }`. `revoke` — снять ранее выданный `approved` (нужен `comment`). Исполнителю уведомление. При `rejected` / `revoke` машины категории выпадают из поиска; незавершённые заказы этого исполнителя по затронутой категории → `published` + возврат холда (`SERVICE_RULES.md`).
+`{ "decision": "approved" | "rejected" | "revoke", "comment": null }`. `revoke` — снять ранее выданный `approved` (нужен `comment`). Исполнителю уведомление. При `rejected` / `revoke` машины категории выпадают из поиска; незавершённые заказы до старта (`awaiting_payment` / `scheduled`) → `published` + возврат средств, а заказы в работе (`in_progress`) → принудительно `disputed` (`SERVICE_RULES.md`).
 
 ### `POST /admin/orders/{orderId}/disputes/{disputeId}/messages`
 
@@ -776,17 +796,25 @@ Webhook от платежного провайдера.
 
 Деньги:
 
-- платёж `authorized` (холд, ещё не выплата) — админ может **целиком** выплатить или **целиком** вернуть (частичных сумм в MVP нет);
-- платёж уже `captured` — денег не трогать, только статус и опциональные санкции при доказанной вине; закрытие в `cancelled` возврата **не** делает;
+- сделка в `dispute_frozen` (средства `funds_secured` до выплаты) — админ может **целиком** выплатить исполнителю (`payout_attempts`) или **целиком** вернуть клиенту (`refund_attempts`), либо при возврате в `in_progress`/`scheduled` разморозить сделку в `funds_secured`;
+- сделка уже `paid_out` / `closed` после выплаты — денег не трогать, только статус и опциональные санкции при доказанной вине; закрытие в `cancelled` возврата **не** делает;
 - платежа не было — денег нет; санкции только по доказательствам.
 
-Если закрытие двигает деньги (выплата / возврат холда) — обязателен `Idempotency-Key` (§8.0).
+Если закрытие двигает деньги (выплата / возврат) — обязателен `Idempotency-Key` (§8.0).
+
+### `POST /admin/deals/{dealId}/refunds/retry`
+
+Повтор неуспешного возврата (`refund_failed`, например, после пополнения баланса обеспечения ЮKassa при `fee_moment = deal_closed`). Обязателен `Idempotency-Key`.
+
+### `POST /admin/deals/{dealId}/resolve-mismatch`
+
+Ручное закрытие `reconciliation_required` с обязательным аудитом в `payment_audit_logs`.
 
 ### `POST /admin/orders/{orderId}/cancel`
 
-Отмена заказа админом из любого статуса, кроме `completed`. На `published` ожидающий кандидат закрывается как `withdrawn`. На `disputed` одновременно закрывает **открытый** спор с исходом `cancelled`. Холд `authorized` возвращается; `captured` не трогается. `cancelled_by_role = admin`, штрафа нет, обеим сторонам уведомление.
+Отмена заказа админом из любого статуса, кроме `completed`. На `published` ожидающий кандидат закрывается как `withdrawn`. На `disputed` одновременно закрывает **открытый** спор с исходом `cancelled`. Если средства в `funds_secured` / `dispute_frozen` / `payout_eligible` — возвращается полная сумма (`refund_attempts`); `paid_out` не трогается. `cancelled_by_role = admin`, штрафа нет, обеим сторонам уведомление.
 
-При возврате холда `authorized` обязателен `Idempotency-Key` (§8.0).
+При возврате средств обязателен `Idempotency-Key` (§8.0).
 
 Запрос: `{ "comment": "Причина для аудита" }`.
 
@@ -794,7 +822,7 @@ Webhook от платежного провайдера.
 
 ### `POST /admin/users/{userId}/block` / `POST /admin/users/{userId}/unblock`
 
-`{ "reason": "..." }`. Заполняет / очищает `blocked_at`, `blocked_reason`. Заблокированный: не в поиске, не создаёт и не принимает заказы. Все его незавершённые заказы → `published` (исключение из правила «после фиксации сделки нельзя в поиск»): назначения `released_at`, кандидаты закрываются, клиентам уведомление «искать снова в этом заказе». Живой холд `authorized` по `secure_deal` → возврат клиенту; `captured` — без автовозврата (§5.5). То же при отзыве `approved` у лицензии (`POST /admin/licenses/{id}/review` с отзывом / повторный reject после approve — если появится отдельный revoke, поведение то же).
+`{ "reason": "..." }`. Заполняет / очищает `blocked_at`, `blocked_reason`. Заблокированный: не в поиске, не создаёт и не принимает заказы. Заказы до начала работы (`awaiting_payment` / `scheduled` и др.) → `published` (исключение из правила «после фиксации сделки нельзя в поиск»): назначения `released_at`, кандидаты закрываются, клиентам уведомление «искать снова в этом заказе»; при `funds_secured` → полный возврат клиенту. Заказы в `in_progress` → принудительный перевод в `disputed` (`dispute_frozen`) для разбора админом; `paid_out` — без автовозврата (§5.5). То же при отзыве `approved` у лицензии.
 
 ### `GET /admin/rating-events?status=pending_admin`
 
@@ -829,23 +857,25 @@ Webhook от платежного провайдера.
 - `negotiation_rejected`
 - `terms_expired`
 
-### Платеж (`payment_records.payment_status`)
+### Сделка (`payment_deals.status`, только `secure_deal`)
 
-У `direct_payment` строк оплаты нет. Статусы строки:
+- `creating` | `open` | `funds_secured` | `payout_eligible` | `dispute_frozen` | `payout_pending` | `paid_out` | `refund_pending` | `refunded` | `closed` | `superseded` | `create_failed` | `payout_failed` | `refund_failed` | `expired` | `expired_refunded_by_provider` | `reconciliation_required`
 
-- `pending`
-- `authorized`
-- `captured`
-- `failed`
-- `cancelled`
-- `refunded`
+### Попытки оплаты / выплаты / возврата
+
+- `payment_attempts.status`: `creating` | `pending` | `succeeded` | `canceled` | `create_failed` | `abandoned`
+- `payout_attempts.status`: `creating` | `pending` | `succeeded` | `canceled` | `create_failed`
+- `refund_attempts.status`: `creating` | `pending` | `succeeded` | `canceled` | `create_failed`
 
 ## 11) Фоновые задачи
 
 - 5 минут: `notified` → `expired`, заказ `published`, исполнителю −3.
 - `terms_confirm_deadline_at` **+ 30 секунд форы**: затем `terms_expired`, заказ `published`, −3 (`ORDER_STATE_MACHINE.md` §7).
-- 1 сутки: `payment_deadline_at` → живую попытку оплаты отменить, заказ `published`, клиенту −3.
+- 1 сутки: `payment_deadline_at` → пометить `pending` как `abandoned`, старую сделку `superseded`, заказ `published`, клиенту −3 только при отсутствии попыток оплаты или явном отказе (при сбое банка/провайдера `0`).
 - 1 сутки: `execution_confirm_deadline_at` → автоподтверждение, `completed`, `late_confirm` −3.
+- 48 часов после `completed`: `payout_eligible_at` → запуск `payout_attempts` (если нет `open` спора).
+- ~10 минут: операционный reconcile (`creating` > 2м, `abandoned` > 2м, `pending` оплаты > 10м, `pending` возврата/выплаты > 5м, просроченный `payout_eligible`, сделки близкие к `provider_expires_at`).
+- 1 раз в сутки: ежедневная финансовая сверка реестров ЮKassa за `T-1`.
 - `planned_start_at`: заказ в `scheduled` → `in_progress` (без кнопки).
 - «Исполнитель не найден»: `published` без `notified` — срочный через 24 ч после `search_activity_at` (последняя отправка запроса / правка / вход в поиск), плановый при `planned_start_at` → `cancelled` (system).
 

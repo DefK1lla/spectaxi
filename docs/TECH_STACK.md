@@ -246,28 +246,29 @@ Mobile: заготовка `apps/mobile/eas.json` (profiles `development` / `pre
 
 ### Оплата
 
-Денежные сущности несут `currency` (справочник `currencies`). Порт **`PaymentProvider`** для `secure_deal` выбирается по `currencies.secure_deal_provider_code`. **MVP:** только `RUB` → адаптер ЮKassa. При расширении: новая валюта в справочнике + адаптер, который принимает оплату и выплачивает на карты нужной зоны; кросс-валютные коридоры (платит в одной валюте, получает в другой) отдельно не проектируем, пока не появится вторая валюта. Домен оплаты не импортирует SDK ЮKassa напрямую.
+Денежные сущности несут `currency` (справочник `currencies`) и хранятся в **целых минорных единицах (`BIGINT`, копейки)**; расчёт в TypeScript ведётся в `bigint` (или целочисленных копейках), использование IEEE 754 `number` для денег запрещено. Порт **`PaymentProvider`** для `secure_deal` выбирается по `currencies.secure_deal_provider_code`. **MVP:** только `RUB` → адаптер ЮKassa. Домен оплаты не импортирует SDK ЮKassa напрямую.
 
-Используется «Безопасная сделка» ЮKassa, а не обычный двухстадийный платёж: тот живёт от 2 часов до 7 дней, а заказ на месяц длится дольше. Сделка держит деньги до 180 дней.
+Используется [«Безопасная сделка» ЮKassa](https://yookassa.ru/developers/solutions-for-platforms/safe-deal/basics), а не обычный двухстадийный платёж: тот живёт от 2 часов до 7 дней, а заказ на месяц и окно спора длятся дольше. Сделка держит деньги до 180 дней. Лимит одной операции в Safe Deal ЮKassa — **150 000 ₽** (до 20 выплат в сутки и 1 500 000 ₽ в месяц на исполнителя).
 
-**Карта исполнителя для выплат** (один раз, в профиле):
+**Карта исполнителя для выплат** (в профиле, `executor_payout_methods`):
 
-1. Приложение открывает в WebView страницу с виджетом выплат ЮKassa.
-2. Исполнитель вводит карту, виджет отдаёт синоним карты (`payout_token`) и маску.
-3. Приложение отправляет их в `PUT /executor/payout-card`. Номер карты к нам не попадает.
+1. Приложение открывает в WebView страницу с [виджетом выплат ЮKassa](https://yookassa.ru/developers/solutions-for-platforms/safe-deal/integration/payouts) (`type: 'safedeal'`).
+2. Исполнитель вводит карту физлица/самозанятого (бизнес-карты не принимаются), виджет отдаёт синоним карты (`payout_token`) и маску.
+3. Приложение отправляет их в `PUT /executor/payout-methods/card`. Номер карты к нам не попадает.
 
-**Оплата заказа:**
+**Оплата заказа (раздельная модель `payment_deals` / `payment_attempts` / `refund_attempts` / `payout_attempts`):**
 
-1. `create-payment` (обязателен `Idempotency-Key`) → API сначала пишет попытку `pending` в БД, затем создаёт сделку (`POST /v3/deals`) и платёж в неё на `amount_to_pay` = `computed_amount` + комиссия сделки (`POST /v3/payments` с `deal.id`). Процент комиссии — переменная `SECURE_DEAL_FEE_PERCENT`, подбирается так, чтобы покрыть комиссию ЮKassa с НДС. После `failed` — новая попытка = новый row; заказ остаётся `awaiting_payment` (`ORDER_STATE_MACHINE.md` §5).
-2. Приложение открывает `confirmation_url` во встроенном браузере, возврат по `spectaxi://payment-return`.
-3. Статус меняет **только вебхук** (и reconcile), не возврат в приложение. ЮKassa уведомления не подписывает: принимаем запросы только с её IP-адресов и перезапрашиваем объект через API, верим ответу API. Идемпотентность — по id события.
-4. Оплата прошла → деньги на балансе сделки (`authorized`). Если заказ ещё `awaiting_payment` → срочный `in_progress` / плановый `scheduled`. Если заказ уже `cancelled` / `published` → автовозврат. Иначе — эскалация по §5.4.
-5. `completed` → выплата исполнителю на `computed_amount` (`POST /v3/payouts` с `deal.id` и `payout_token`) → `captured`, ЮKassa закрывает сделку.
-6. Отмена, возврат в поиск, правка на `awaiting_payment`, решение админа «вернуть» → возврат клиенту по **живой** попытке (`POST /v3/refunds` с `deal.id`).
-7. Сделку никто не закрыл за 180 дней → ЮKassa сама возвращает деньги клиенту, приходит уведомление, заказ → `disputed`.
-8. **Регулярный reconcile** (pg-boss, ~каждые 10 мин): выборка зависших `pending` / `authorized` и близких к 180 дням → GET у ЮKassa → тот же apply-path, что webhook (`ORDER_STATE_MACHINE.md` §5.3). Непонятный mismatch → алерт, деньги не трогать. Полный реестр сделок магазина за день — не MVP.
+1. `create-payment` (обязателен `Idempotency-Key`) → API в транзакции с `FOR UPDATE` пишет намерение в `payment_deals` (`creating`, `fee_moment = deal_closed`) и `payment_attempts` (`creating`) с ключом идемпотентности до вызова ЮKassa. Затем создаёт сделку (`POST /v3/deals` с `fee_moment: "deal_closed"`) и платёж (`POST /v3/payments` с `deal.id` и `deal.settlements: [{ type: "payout", amount: seller_payout_amount_minor }]`) на `amount_to_pay_minor = computed_amount_minor + platform_fee_amount_minor`. Тариф сервисного сбора берётся из версионируемой таблицы `fee_configs` (рассчитан так, чтобы покрыть комиссию ЮKassa 4–4,7% + НДС 22% с комиссии и налоговую нагрузку). После `canceled` у провайдера — новая попытка внутри той же сделки; закрытие формы оплаты оставляет статус `pending` (кнопка «Продолжить оплату»).
+2. Приложение открывает `confirmation_url` во встроенном браузере, возврат по `spectaxi://payment-return`. Приём оплаты только разрешёнными в Safe Deal методами (карты, SberPay, ЮMoney — **без СБП**, см. [документацию ЮKassa](https://yookassa.ru/developers/solutions-for-platforms/safe-deal/integration/payments)).
+3. Статус меняет **только подтверждённый `GET` у провайдера** (после webhook или reconcile) через единый `PaymentStateApplier`, не возврат в приложение. ЮKassa уведомления не подписывает: принимаем запросы только с её IP-адресов и дедуплицируем по составному ключу `dedup_key = "{provider}:{event}:{object_id}"` (отдельного `event_id` в контракте ЮKassa нет — [документация webhooks](https://yookassa.ru/developers/using-api/webhooks)).
+4. Оплата прошла (`payment.succeeded`) → деньги на балансе сделки (`funds_secured`). Если заказ ещё `awaiting_payment` → срочный `in_progress` / плановый `scheduled`. Если заказ уже `cancelled` / `published` или сделка `superseded` → автовозврат (`refund_attempts`). Иначе — `reconciliation_required` + эскалация в `disputed`.
+5. `completed` → старт **48-часового окна спора** (`payout_eligible`). Если за 48 часов спор не открыт → выплата исполнителю на `seller_payout_amount_minor` (`POST /v3/payouts` с `deal.id` и `payout_token`) → `payout_pending` → `paid_out` → `deal.closed`. При `payout.canceled` → `payout_failed` и обновление карты исполнителем.
+6. Отмена на `scheduled`, возврат в поиск после оплаты, правка на `awaiting_payment` после оплаты, решение админа «вернуть» в споре → полный возврат клиенту (`POST /v3/refunds` с `payment_id` и `deal.refund_settlements`).
+7. **Фискализация 54-ФЗ:** встроенное решение «Чеки от ЮKassa» не работает с Безопасной сделкой ([документация по чекам](https://yookassa.ru/developers/solutions-for-platforms/safe-deal/integration/receipts)). Подключается **сторонняя облачная онлайн-касса**, чеки формируются отдельным запросом (`POST /v3/receipts`) **только на вознаграждение платформы** (`platform_fee_amount_minor`) при оплате и возврате.
+8. Сделку никто не закрыл за 180 дней → ЮKassa сама возвращает деньги клиенту (`expired_refunded_by_provider`), заказ → `disputed`.
+9. **Операционный reconcile** (`pg-boss`, ~10 мин) + **ежедневная финансовая сверка** (1 раз в сутки с реестром операций ЮKassa за `T-1`, сохранение в `reconciliation_reports`).
 
-При возврате клиенту ЮKassa возвращает всю сумму, включая комиссию сделки, а свою комиссию за эквайринг списывает с баланса магазина. Значит, каждая отмена оплаченного заказа стоит платформе около 4–5% его суммы.
+При `fee_moment = deal_closed` при возврате клиенту ЮKassa возвращает всю `amount_to_pay`, а свою невозмещаемую комиссию за эквайринг с НДС списывает с **баланса обеспечения платформы** (при его нехватке возврат отклоняется с `insufficient_funds` — требуется пополнение баланса и ретрай админом, [документация ЮKassa по возвратам](https://yookassa.ru/developers/solutions-for-platforms/safe-deal/integration/refunds)).
 
 Нативный SDK ЮKassa не нужен: обёртки под React Native сторонние и ломаются при обновлениях iOS/Android. Вернуться к вопросу, только если конверсия оплаты через браузер окажется низкой.
 
@@ -285,8 +286,8 @@ Sentry ловит ошибки, логи смотрим в консоли пла
 | Метрика                                                                                     | Алерт                                   | Зачем                                               |
 | ------------------------------------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------- |
 | Отставание очереди pg-boss, число просроченных дедлайнов заказа                             | Просрочка дольше 2 минут                | Таймеры 5 минут и суток — основа штрафов и статусов |
-| Ошибки обработки вебхуков ЮKassa; платежи в `pending` / `authorized` без движения           | Любая ошибка вебхука; выплата не прошла | Деньги                                              |
-| `payment_reconcile_mismatch`; залипшие `pending` (>15 мин) / `authorized` после `completed` | Любой mismatch; залипание дольше порога | Потерянный webhook / зависла выплата                |
+| Ошибки обработки вебхуков ЮKassa; застрявшие `creating` / `abandoned` / `payout_failed` / `refund_failed` | Любая ошибка вебхука; выплата/возврат упали | Деньги и своевременные алерты админу |
+| `payment_reconcile_mismatch`; расхождение в ежедневной сверке реестров; сделки < 14 дн до `expires_at` | Любой mismatch; приближение 180 дн | Потерянный webhook / зависший возврат или выплата |
 | Отправленные коды входа по каналам (Telegram / SMS) в час                                   | Резкий рост                             | Расходы и признак атаки ботов                       |
 | Запросы к DaData за сутки                                                                   | 80% от 10 000                           | Бесплатный лимит                                    |
 | Время ответа `GET /search/machinery` (p95)                                                  | Выше 600 мс                             | Требование из `API_CONTRACT_MVP.md` §12             |
